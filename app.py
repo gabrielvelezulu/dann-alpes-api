@@ -19,14 +19,185 @@ db      = client["ISIS2304D15202610"]
 reviews = db["reviews"]
 
 
-
+# ─── Health check ─────────────────────────────────────────────
 @app.get("/")
 def inicio():
     return {"estado": "Dann-Alpes Reviews API funcionando correctamente"}
 
 
+# ══════════════════════════════════════════════════════════════
+# RFC1 — Top 10 hoteles por calificación promedio
+# GET /consultas/top-hoteles?fecha_inicio=2024-01-01&fecha_fin=2024-12-31
+# ══════════════════════════════════════════════════════════════
+@app.get("/consultas/top-hoteles")
+def rfc1_top_hoteles(fecha_inicio: str = "2024-01-01", fecha_fin: str = "2024-12-31"):
+    pipeline = [
+        { "$match": {
+            "estado": "publicada",
+            "fecha_creacion": { "$gte": fecha_inicio, "$lte": fecha_fin }
+        }},
+        { "$group": {
+            "_id":                   "$hotel_id",
+            "hotel_nombre":          { "$first": "$hotel_nombre" },
+            "hotel_ciudad":          { "$first": "$hotel_ciudad" },
+            "calificacion_promedio": { "$avg": "$calificacion" },
+            "total_resenas":         { "$sum": 1 }
+        }},
+        { "$sort": { "calificacion_promedio": -1 } },
+        { "$limit": 10 },
+        { "$project": {
+            "_id": 0,
+            "hotel_id":              "$_id",
+            "hotel_nombre":          1,
+            "hotel_ciudad":          1,
+            "calificacion_promedio": { "$round": ["$calificacion_promedio", 2] },
+            "total_resenas":         1
+        }}
+    ]
+    return list(reviews.aggregate(pipeline))
 
-@app.post("/reviews")
+
+# ══════════════════════════════════════════════════════════════
+# RFC2 — Evolución mensual de calificación de un hotel
+# GET /consultas/evolucion/{hotel_id}?anio=2024
+# ══════════════════════════════════════════════════════════════
+@app.get("/consultas/evolucion/{hotel_id}")
+def rfc2_evolucion(hotel_id: int, anio: int = 2024):
+    fecha_inicio = f"{anio}-01-01"
+    fecha_fin    = f"{anio}-12-31"
+    pipeline = [
+        { "$match": {
+            "estado":   "publicada",
+            "hotel_id": hotel_id,
+            "fecha_creacion": { "$gte": fecha_inicio, "$lte": fecha_fin }
+        }},
+        { "$addFields": {
+            "fecha_dt": { "$dateFromString": { "dateString": "$fecha_creacion" } }
+        }},
+        { "$group": {
+            "_id":                   { "mes": { "$month": "$fecha_dt" } },
+            "hotel_nombre":          { "$first": "$hotel_nombre" },
+            "calificacion_promedio": { "$avg": "$calificacion" },
+            "total_resenas":         { "$sum": 1 }
+        }},
+        { "$sort": { "_id.mes": 1 } },
+        { "$project": {
+            "_id": 0,
+            "mes":                   "$_id.mes",
+            "hotel_nombre":          1,
+            "calificacion_promedio": { "$round": ["$calificacion_promedio", 2] },
+            "total_resenas":         1
+        }}
+    ]
+    return list(reviews.aggregate(pipeline))
+
+
+# ══════════════════════════════════════════════════════════════
+# RFC3 — Perfil comparativo de hoteles por ciudad
+# GET /consultas/comparativo?ciudad=Bogota
+# ══════════════════════════════════════════════════════════════
+@app.get("/consultas/comparativo")
+def rfc3_comparativo(ciudad: str = "Bogota"):
+    pipeline = [
+        { "$match": { "estado": "publicada", "hotel_ciudad": ciudad } },
+        { "$group": {
+            "_id":          "$hotel_id",
+            "hotel_nombre": { "$first": "$hotel_nombre" },
+            "calificacion_promedio": { "$avg": "$calificacion" },
+            "total_resenas": { "$sum": 1 },
+            "con_respuesta": { "$sum": { "$cond": [{ "$ne": ["$respuesta_admin", None] }, 1, 0] } },
+            "destacadas":    { "$sum": { "$cond": ["$destacada", 1, 0] } }
+        }},
+        { "$addFields": {
+            "pct_con_respuesta": { "$round": [{ "$multiply": [{ "$divide": ["$con_respuesta", "$total_resenas"] }, 100] }, 1] },
+            "pct_destacadas":    { "$round": [{ "$multiply": [{ "$divide": ["$destacadas", "$total_resenas"] }, 100] }, 1] }
+        }},
+        { "$sort": { "calificacion_promedio": -1 } },
+        { "$project": {
+            "_id": 0,
+            "hotel_id":              "$_id",
+            "hotel_nombre":          1,
+            "calificacion_promedio": { "$round": ["$calificacion_promedio", 2] },
+            "total_resenas":         1,
+            "pct_con_respuesta":     1,
+            "pct_destacadas":        1
+        }}
+    ]
+    resultado = list(reviews.aggregate(pipeline))
+    if resultado:
+        promedio_ciudad = round(
+            sum(r["calificacion_promedio"] for r in resultado) / len(resultado), 2
+        )
+        for r in resultado:
+            r["bajo_promedio_ciudad"] = r["calificacion_promedio"] < promedio_ciudad
+        return {"ciudad": ciudad, "promedio_ciudad": promedio_ciudad, "hoteles": resultado}
+    return {"ciudad": ciudad, "hoteles": []}
+
+
+# ══════════════════════════════════════════════════════════════
+# RF4 — Consultar reseñas de un hotel (público, paginado)
+# GET /hotel/{hotel_id}/resenas?orden=fecha|utilidad&pagina=1&por_pagina=10
+# ══════════════════════════════════════════════════════════════
+@app.get("/hotel/{hotel_id}/resenas")
+def ver_resenas_hotel(hotel_id: int, orden: str = "fecha", pagina: int = 1, por_pagina: int = 10):
+    skip       = (pagina - 1) * por_pagina
+    sort_field = "fecha_creacion" if orden == "fecha" else "total_votos"
+
+    resultado = []
+    if pagina == 1:
+        destacada = reviews.find_one(
+            {"hotel_id": hotel_id, "estado": "publicada", "destacada": True},
+            {"_id": 1, "calificacion": 1, "texto": 1, "fecha_creacion": 1,
+             "total_votos": 1, "respuesta_admin": 1, "cliente_id": 1, "destacada": 1}
+        )
+        if destacada:
+            destacada["_id"] = str(destacada["_id"])
+            resultado.append(destacada)
+
+    cursor = reviews.find(
+        {"hotel_id": hotel_id, "estado": "publicada", "destacada": False},
+        {"_id": 1, "calificacion": 1, "texto": 1, "fecha_creacion": 1,
+         "total_votos": 1, "respuesta_admin": 1, "cliente_id": 1, "destacada": 1}
+    ).sort(sort_field, -1).skip(skip).limit(por_pagina)
+
+    for r in cursor:
+        r["_id"] = str(r["_id"])
+        resultado.append(r)
+
+    total = reviews.count_documents({"hotel_id": hotel_id, "estado": "publicada"})
+    return {"total": total, "pagina": pagina, "resenas": resultado}
+
+
+# ══════════════════════════════════════════════════════════════
+# RF6 — Historial de reseñas del cliente
+# GET /cliente/{cliente_id}/resenas?orden=fecha|hotel
+# ══════════════════════════════════════════════════════════════
+@app.get("/cliente/{cliente_id}/resenas")
+def historial_cliente(cliente_id: int, orden: str = "fecha"):
+    sort_field = "fecha_creacion" if orden == "fecha" else "hotel_nombre"
+    sort_dir   = -1 if orden == "fecha" else 1
+
+    cursor = reviews.find(
+        {"cliente_id": cliente_id},
+        {"_id": 1, "hotel_nombre": 1, "hotel_ciudad": 1, "calificacion": 1,
+         "texto": 1, "fecha_creacion": 1, "estado": 1,
+         "total_votos": 1, "respuesta_admin": 1}
+    ).sort(sort_field, sort_dir)
+
+    resultado = []
+    for r in cursor:
+        r["_id"] = str(r["_id"])
+        resultado.append(r)
+    return {"resenas": resultado}
+
+
+# ══════════════════════════════════════════════════════════════
+# RF1 — Crear reseña
+# POST /resenas
+# Body: { hotel_id, hotel_nombre, hotel_ciudad, cliente_id,
+#         reserva_id, calificacion, texto }
+# ══════════════════════════════════════════════════════════════
+@app.post("/resenas")
 def crear_resena(datos: dict):
     campos = ["hotel_id","hotel_nombre","hotel_ciudad","cliente_id","reserva_id","calificacion","texto"]
     for c in campos:
@@ -63,8 +234,12 @@ def crear_resena(datos: dict):
     return {"mensaje": "Reseña creada", "id": str(result.inserted_id)}
 
 
-
-@app.put("/reviews/{id}")
+# ══════════════════════════════════════════════════════════════
+# RF2 — Editar reseña
+# PUT /resenas/{id}
+# Body: { calificacion?, texto? }
+# ══════════════════════════════════════════════════════════════
+@app.put("/resenas/{id}")
 def editar_resena(id: str, datos: dict):
     update = {}
     if "calificacion" in datos:
@@ -85,8 +260,11 @@ def editar_resena(id: str, datos: dict):
     return {"mensaje": "Reseña actualizada"}
 
 
-
-@app.delete("/reviews/{id}")
+# ══════════════════════════════════════════════════════════════
+# RF3 — Eliminar reseña (cliente)
+# DELETE /resenas/{id}
+# ══════════════════════════════════════════════════════════════
+@app.delete("/resenas/{id}")
 def eliminar_resena(id: str):
     result = reviews.update_one(
         {"_id": ObjectId(id)},
@@ -97,39 +275,12 @@ def eliminar_resena(id: str):
     return {"mensaje": "Reseña eliminada"}
 
 
-
-@app.get("/reviews/hotel/{hotel_id}")
-def ver_resenas_hotel(hotel_id: int, orden: str = "fecha", pagina: int = 1, por_pagina: int = 10):
-    skip       = (pagina - 1) * por_pagina
-    sort_field = "fecha_creacion" if orden == "fecha" else "total_votos"
-
-    resultado = []
-    if pagina == 1:
-        destacada = reviews.find_one(
-            {"hotel_id": hotel_id, "estado": "publicada", "destacada": True},
-            {"_id": 1, "calificacion": 1, "texto": 1, "fecha_creacion": 1,
-             "total_votos": 1, "respuesta_admin": 1, "cliente_id": 1, "destacada": 1}
-        )
-        if destacada:
-            destacada["_id"] = str(destacada["_id"])
-            resultado.append(destacada)
-
-    cursor = reviews.find(
-        {"hotel_id": hotel_id, "estado": "publicada", "destacada": False},
-        {"_id": 1, "calificacion": 1, "texto": 1, "fecha_creacion": 1,
-         "total_votos": 1, "respuesta_admin": 1, "cliente_id": 1, "destacada": 1}
-    ).sort(sort_field, -1).skip(skip).limit(por_pagina)
-
-    for r in cursor:
-        r["_id"] = str(r["_id"])
-        resultado.append(r)
-
-    total = reviews.count_documents({"hotel_id": hotel_id, "estado": "publicada"})
-    return {"total": total, "pagina": pagina, "resenas": resultado}
-
-
-
-@app.post("/reviews/{id}/votar")
+# ══════════════════════════════════════════════════════════════
+# RF5 — Marcar reseña como útil
+# POST /resenas/{id}/votar
+# Body: { cliente_id }
+# ══════════════════════════════════════════════════════════════
+@app.post("/resenas/{id}/votar")
 def votar_resena(id: str, datos: dict):
     cliente_id = int(datos.get("cliente_id", 0))
     if not cliente_id:
@@ -148,28 +299,12 @@ def votar_resena(id: str, datos: dict):
     return {"mensaje": "Voto registrado"}
 
 
-
-@app.get("/reviews/cliente/{cliente_id}")
-def historial_cliente(cliente_id: int, orden: str = "fecha"):
-    sort_field = "fecha_creacion" if orden == "fecha" else "hotel_nombre"
-    sort_dir   = -1 if orden == "fecha" else 1
-
-    cursor = reviews.find(
-        {"cliente_id": cliente_id},
-        {"_id": 1, "hotel_nombre": 1, "hotel_ciudad": 1, "calificacion": 1,
-         "texto": 1, "fecha_creacion": 1, "estado": 1,
-         "total_votos": 1, "respuesta_admin": 1}
-    ).sort(sort_field, sort_dir)
-
-    resultado = []
-    for r in cursor:
-        r["_id"] = str(r["_id"])
-        resultado.append(r)
-    return {"resenas": resultado}
-
-
-
-@app.post("/reviews/{id}/respuesta")
+# ══════════════════════════════════════════════════════════════
+# RF7 — Responder / editar respuesta del admin
+# POST /resenas/{id}/respuesta
+# Body: { admin_id, texto }
+# ══════════════════════════════════════════════════════════════
+@app.post("/resenas/{id}/respuesta")
 def responder_resena(id: str, datos: dict):
     if "admin_id" not in datos or "texto" not in datos:
         raise HTTPException(status_code=400, detail="admin_id y texto son requeridos")
@@ -200,8 +335,11 @@ def responder_resena(id: str, datos: dict):
     return {"mensaje": "Respuesta guardada"}
 
 
-
-@app.delete("/reviews/{id}/admin")
+# ══════════════════════════════════════════════════════════════
+# RF8 — Eliminar reseña (administrador por política)
+# DELETE /resenas/{id}/admin
+# ══════════════════════════════════════════════════════════════
+@app.delete("/resenas/{id}/admin")
 def eliminar_resena_admin(id: str):
     result = reviews.update_one(
         {"_id": ObjectId(id)},
@@ -212,7 +350,12 @@ def eliminar_resena_admin(id: str):
     return {"mensaje": "Reseña eliminada por administrador"}
 
 
-@app.post("/reviews/{id}/destacar")
+# ══════════════════════════════════════════════════════════════
+# RF9 — Destacar reseña (solo 1 por hotel)
+# POST /resenas/{id}/destacar
+# Body: { hotel_id }
+# ══════════════════════════════════════════════════════════════
+@app.post("/resenas/{id}/destacar")
 def destacar_resena(id: str, datos: dict):
     hotel_id = int(datos.get("hotel_id", 0))
     if not hotel_id:
@@ -229,105 +372,3 @@ def destacar_resena(id: str, datos: dict):
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Reseña no encontrada")
     return {"mensaje": "Reseña destacada"}
-
-
-@app.get("/rfc/top-hoteles")
-def rfc1_top_hoteles(fecha_inicio: str = "2024-01-01", fecha_fin: str = "2024-12-31"):
-    pipeline = [
-        { "$match": {
-            "estado": "publicada",
-            "fecha_creacion": { "$gte": fecha_inicio, "$lte": fecha_fin }
-        }},
-        { "$group": {
-            "_id":                   "$hotel_id",
-            "hotel_nombre":          { "$first": "$hotel_nombre" },
-            "hotel_ciudad":          { "$first": "$hotel_ciudad" },
-            "calificacion_promedio": { "$avg": "$calificacion" },
-            "total_resenas":         { "$sum": 1 }
-        }},
-        { "$sort": { "calificacion_promedio": -1 } },
-        { "$limit": 10 },
-        { "$project": {
-            "_id": 0,
-            "hotel_id":              "$_id",
-            "hotel_nombre":          1,
-            "hotel_ciudad":          1,
-            "calificacion_promedio": { "$round": ["$calificacion_promedio", 2] },
-            "total_resenas":         1
-        }}
-    ]
-    return list(reviews.aggregate(pipeline))
-
-
-
-@app.get("/rfc/evolucion/{hotel_id}")
-def rfc2_evolucion(hotel_id: int, anio: int = 2024):
-    fecha_inicio = f"{anio}-01-01"
-    fecha_fin    = f"{anio}-12-31"
-
-    pipeline = [
-        { "$match": {
-            "estado":   "publicada",
-            "hotel_id": hotel_id,
-            "fecha_creacion": { "$gte": fecha_inicio, "$lte": fecha_fin }
-        }},
-        { "$addFields": {
-            "fecha_dt": { "$dateFromString": { "dateString": "$fecha_creacion" } }
-        }},
-        { "$group": {
-            "_id":                   { "mes": { "$month": "$fecha_dt" } },
-            "hotel_nombre":          { "$first": "$hotel_nombre" },
-            "calificacion_promedio": { "$avg": "$calificacion" },
-            "total_resenas":         { "$sum": 1 }
-        }},
-        { "$sort": { "_id.mes": 1 } },
-        { "$project": {
-            "_id": 0,
-            "mes":                   "$_id.mes",
-            "hotel_nombre":          1,
-            "calificacion_promedio": { "$round": ["$calificacion_promedio", 2] },
-            "total_resenas":         1
-        }}
-    ]
-    return list(reviews.aggregate(pipeline))
-
-
-
-@app.get("/rfc/comparativo")
-def rfc3_comparativo(ciudad: str = "Bogota"):
-    pipeline = [
-        { "$match": { "estado": "publicada", "hotel_ciudad": ciudad } },
-        { "$group": {
-            "_id":          "$hotel_id",
-            "hotel_nombre": { "$first": "$hotel_nombre" },
-            "calificacion_promedio": { "$avg": "$calificacion" },
-            "total_resenas": { "$sum": 1 },
-            "con_respuesta": { "$sum": { "$cond": [{ "$ne": ["$respuesta_admin", None] }, 1, 0] } },
-            "destacadas":    { "$sum": { "$cond": ["$destacada", 1, 0] } }
-        }},
-        { "$addFields": {
-            "pct_con_respuesta": { "$round": [{ "$multiply": [{ "$divide": ["$con_respuesta", "$total_resenas"] }, 100] }, 1] },
-            "pct_destacadas":    { "$round": [{ "$multiply": [{ "$divide": ["$destacadas", "$total_resenas"] }, 100] }, 1] }
-        }},
-        { "$sort": { "calificacion_promedio": -1 } },
-        { "$project": {
-            "_id": 0,
-            "hotel_id":              "$_id",
-            "hotel_nombre":          1,
-            "calificacion_promedio": { "$round": ["$calificacion_promedio", 2] },
-            "total_resenas":         1,
-            "pct_con_respuesta":     1,
-            "pct_destacadas":        1
-        }}
-    ]
-    resultado = list(reviews.aggregate(pipeline))
-
-    if resultado:
-        promedio_ciudad = round(
-            sum(r["calificacion_promedio"] for r in resultado) / len(resultado), 2
-        )
-        for r in resultado:
-            r["bajo_promedio_ciudad"] = r["calificacion_promedio"] < promedio_ciudad
-        return {"ciudad": ciudad, "promedio_ciudad": promedio_ciudad, "hoteles": resultado}
-
-    return {"ciudad": ciudad, "hoteles": []}
